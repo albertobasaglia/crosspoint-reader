@@ -12,6 +12,9 @@
 #include "activities/ActivityWithSubactivity.h"
 #include "util/ButtonNavigator.h"
 
+#define DEFAULT_UNKNOWN_SSID_INPUT ""
+#define DEFAULT_UNKNOWN_PASS_INPUT ""
+
 // Structure to hold WiFi network information
 struct WifiNetworkInfo {
   std::string ssid;
@@ -29,7 +32,9 @@ enum class WifiSelectionState {
   CONNECTED,          // Successfully connected
   SAVE_PROMPT,        // Asking user if they want to save the password
   CONNECTION_FAILED,  // Connection failed
-  FORGET_PROMPT       // Asking user if they want to forget the network
+  FORGET_PROMPT,      // Asking user if they want to forget the network
+  HIDDEN_NAME_ENTRY,
+  HIDDEN_PASSWORD_ENTRY
 };
 
 /**
@@ -52,6 +57,10 @@ class WifiSelectionActivity final : public ActivityWithSubactivity {
   int selectedNetworkIndex = 0;
   std::vector<WifiNetworkInfo> networks;
   const std::function<void(bool connected)> onComplete;
+
+  // hidden network stuff
+  std::string hidden_ssid;
+  std::string hidden_password;
 
   // Selected network for connection
   std::string selectedSSID;
@@ -92,7 +101,7 @@ class WifiSelectionActivity final : public ActivityWithSubactivity {
   void startWifiScan();
   void processWifiScanResults();
   void selectNetwork(int index);
-  void attemptConnection();
+  void attemptConnection(bool hidden);
   void checkConnectionStatus();
   std::string getSignalStrengthIndicator(int32_t rssi) const;
 

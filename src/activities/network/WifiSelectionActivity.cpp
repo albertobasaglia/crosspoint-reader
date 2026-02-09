@@ -172,7 +172,37 @@ void WifiSelectionActivity::processWifiScanResults() {
 }
 
 void WifiSelectionActivity::selectNetwork(const int index) {
-  if (index < 0 || index >= static_cast<int>(networks.size())) {
+  if (index < 0 || index >= 1 + static_cast<int>(networks.size())) {
+    return;
+  }
+
+  if (index == static_cast<int>(networks.size())) {
+    // HIDDEN NETWORK
+
+    hidden_ssid.clear();
+    hidden_password.clear();
+
+
+    state = WifiSelectionState::HIDDEN_NAME_ENTRY;
+    xSemaphoreTake(renderingMutex, portMAX_DELAY);
+    enterNewActivity(new KeyboardEntryActivity(
+        renderer, mappedInput, "Enter SSID",
+        DEFAULT_UNKNOWN_SSID_INPUT,     // No initial text
+        50,     // Y position
+        64,     // Max name length
+        false,  // Show password by default (hard keyboard to use)
+        [this](const std::string& text) {
+          hidden_ssid = text;
+          exitActivity();
+        },
+        [this] {
+          state = WifiSelectionState::NETWORK_LIST;
+          updateRequired = true;
+          exitActivity();
+        }));
+    updateRequired = true;
+    xSemaphoreGive(renderingMutex);
+
     return;
   }
 
@@ -190,7 +220,7 @@ void WifiSelectionActivity::selectNetwork(const int index) {
     usedSavedPassword = true;
     Serial.printf("[%lu] [WiFi] Using saved password for %s, length: %zu\n", millis(), selectedSSID.c_str(),
                   enteredPassword.size());
-    attemptConnection();
+    attemptConnection(false);
     return;
   }
 
@@ -218,11 +248,11 @@ void WifiSelectionActivity::selectNetwork(const int index) {
     xSemaphoreGive(renderingMutex);
   } else {
     // Connect directly for open networks
-    attemptConnection();
+    attemptConnection(false);
   }
 }
 
-void WifiSelectionActivity::attemptConnection() {
+void WifiSelectionActivity::attemptConnection(bool hidden) {
   state = WifiSelectionState::CONNECTING;
   connectionStartTime = millis();
   connectedIP.clear();
@@ -230,6 +260,11 @@ void WifiSelectionActivity::attemptConnection() {
   updateRequired = true;
 
   WiFi.mode(WIFI_STA);
+
+  if (hidden) {
+    WiFi.begin(hidden_ssid.c_str(), hidden_password.c_str());
+    return;
+  }
 
   if (selectedRequiresPassword && !enteredPassword.empty()) {
     WiFi.begin(selectedSSID.c_str(), enteredPassword.c_str());
@@ -292,6 +327,32 @@ void WifiSelectionActivity::loop() {
     return;
   }
 
+  if (state == WifiSelectionState::HIDDEN_NAME_ENTRY) {
+    Serial.printf("SSID is %s\n", hidden_ssid.c_str());
+
+    state = WifiSelectionState::HIDDEN_PASSWORD_ENTRY;
+    xSemaphoreTake(renderingMutex, portMAX_DELAY);
+    enterNewActivity(new KeyboardEntryActivity(
+        renderer, mappedInput, "Enter WiFi Password",
+        DEFAULT_UNKNOWN_PASS_INPUT,     // No initial text
+        50,     // Y position
+        64,     // Max name length
+        false,  // Show password by default (hard keyboard to use)
+        [this](const std::string& text) {
+          hidden_password = text;
+          exitActivity();
+        },
+        [this] {
+          state = WifiSelectionState::NETWORK_LIST;
+          updateRequired = true;
+          exitActivity();
+        }));
+    updateRequired = true;
+    xSemaphoreGive(renderingMutex);
+
+    return;
+  }
+
   // Check scan progress
   if (state == WifiSelectionState::SCANNING) {
     processWifiScanResults();
@@ -304,9 +365,14 @@ void WifiSelectionActivity::loop() {
     return;
   }
 
+  if (state == WifiSelectionState::HIDDEN_PASSWORD_ENTRY) {
+    attemptConnection(true);
+    return;
+  }
+
   if (state == WifiSelectionState::PASSWORD_ENTRY) {
     // Reach here once password entry finished in subactivity
-    attemptConnection();
+    attemptConnection(false);
     return;
   }
 
@@ -422,12 +488,12 @@ void WifiSelectionActivity::loop() {
 
     // Handle navigation
     buttonNavigator.onNext([this] {
-      selectedNetworkIndex = ButtonNavigator::nextIndex(selectedNetworkIndex, networks.size());
+      selectedNetworkIndex = ButtonNavigator::nextIndex(selectedNetworkIndex, networks.size() + 1);
       updateRequired = true;
     });
 
     buttonNavigator.onPrevious([this] {
-      selectedNetworkIndex = ButtonNavigator::previousIndex(selectedNetworkIndex, networks.size());
+      selectedNetworkIndex = ButtonNavigator::previousIndex(selectedNetworkIndex, networks.size() + 1);
       updateRequired = true;
     });
   }
@@ -532,13 +598,31 @@ void WifiSelectionActivity::renderNetworkList() const {
 
     // Draw networks
     int displayIndex = 0;
-    for (size_t i = scrollOffset; i < networks.size() && displayIndex < maxVisibleNetworks; i++, displayIndex++) {
+    // +1 here handles the last entry, the "HIDDEN NETWORK" entry
+    for (size_t i = scrollOffset; i < networks.size() + 1 && displayIndex < maxVisibleNetworks; i++, displayIndex++) {
       const int networkY = startY + displayIndex * lineHeight;
       const auto& network = networks[i];
 
+      const int selection_indicator_x = 5;
+      const int network_displayname_x = 20;
+      const int network_strength_offset_x = 90;
+      const int network_strength_x = pageWidth - network_strength_offset_x;
+      const int network_savedpassword_offset_x = 50;
+      const int network_savedpassword_x = pageWidth - network_savedpassword_offset_x;
+      const int network_haspassword_offset_x = 30;
+      const int network_haspassword_x = pageWidth - network_haspassword_offset_x;
+      const int network_scroll_offset_x = 15;
+      const int network_scroll_x = 15;
+
+
       // Draw selection indicator
       if (static_cast<int>(i) == selectedNetworkIndex) {
-        renderer.drawText(UI_10_FONT_ID, 5, networkY, ">");
+        renderer.drawText(UI_10_FONT_ID, selection_indicator_x, networkY, ">");
+      }
+
+      if(i==networks.size()) {
+              renderer.drawText(UI_10_FONT_ID, network_displayname_x, networkY, "CONNECT TO HIDDEN NETWORK");
+              continue;
       }
 
       // Draw network name (truncate if too long)
@@ -546,20 +630,20 @@ void WifiSelectionActivity::renderNetworkList() const {
       if (displayName.length() > 33) {
         displayName.replace(30, displayName.length() - 30, "...");
       }
-      renderer.drawText(UI_10_FONT_ID, 20, networkY, displayName.c_str());
+      renderer.drawText(UI_10_FONT_ID, network_displayname_x, networkY, displayName.c_str());
 
       // Draw signal strength indicator
       std::string signalStr = getSignalStrengthIndicator(network.rssi);
-      renderer.drawText(UI_10_FONT_ID, pageWidth - 90, networkY, signalStr.c_str());
+      renderer.drawText(UI_10_FONT_ID, network_strength_x, networkY, signalStr.c_str());
 
       // Draw saved indicator (checkmark) for networks with saved passwords
       if (network.hasSavedPassword) {
-        renderer.drawText(UI_10_FONT_ID, pageWidth - 50, networkY, "+");
+        renderer.drawText(UI_10_FONT_ID, network_savedpassword_x, networkY, "+");
       }
 
       // Draw lock icon for encrypted networks
       if (network.isEncrypted) {
-        renderer.drawText(UI_10_FONT_ID, pageWidth - 30, networkY, "*");
+        renderer.drawText(UI_10_FONT_ID, network_haspassword_x, networkY, "*");
       }
     }
 
