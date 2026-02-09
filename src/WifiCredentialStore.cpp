@@ -3,6 +3,7 @@
 #include <HalStorage.h>
 #include <HardwareSerial.h>
 #include <Serialization.h>
+#include <algorithm>
 
 // Initialize the static instance
 WifiCredentialStore WifiCredentialStore::instance;
@@ -100,13 +101,17 @@ bool WifiCredentialStore::loadFromFile() {
   return true;
 }
 
-bool WifiCredentialStore::addCredential(const std::string& ssid, const std::string& password) {
+bool WifiCredentialStore::addCredential(const std::string& ssid, const std::string& password, bool isHidden) {
+  // Determine the storage key. If hidden, prepend the control character.
+  std::string storageSsid = isHidden ? (HIDDEN_PREFIX + ssid) : ssid;
+
   // Check if this SSID already exists and update it
   const auto cred = find_if(credentials.begin(), credentials.end(),
-                            [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
+                            [&storageSsid](const WifiCredential& cred) { return cred.ssid == storageSsid; });
+  
   if (cred != credentials.end()) {
     cred->password = password;
-    Serial.printf("[%lu] [WCS] Updated credentials for: %s\n", millis(), ssid.c_str());
+    Serial.printf("[%lu] [WCS] Updated credentials for: %s (Hidden: %s)\n", millis(), ssid.c_str(), isHidden ? "Yes" : "No");
     return saveToFile();
   }
 
@@ -117,14 +122,23 @@ bool WifiCredentialStore::addCredential(const std::string& ssid, const std::stri
   }
 
   // Add new credential
-  credentials.push_back({ssid, password});
-  Serial.printf("[%lu] [WCS] Added credentials for: %s\n", millis(), ssid.c_str());
+  credentials.push_back({storageSsid, password});
+  Serial.printf("[%lu] [WCS] Added credentials for: %s (Hidden: %s)\n", millis(), ssid.c_str(), isHidden ? "Yes" : "No");
   return saveToFile();
 }
 
 bool WifiCredentialStore::removeCredential(const std::string& ssid) {
-  const auto cred = find_if(credentials.begin(), credentials.end(),
+  // First, try to find the SSID as a standard network
+  auto cred = find_if(credentials.begin(), credentials.end(),
                             [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
+
+  // If not found, try to find it as a hidden network
+  if (cred == credentials.end()) {
+      std::string hiddenSsid = HIDDEN_PREFIX + ssid;
+      cred = find_if(credentials.begin(), credentials.end(),
+                     [&hiddenSsid](const WifiCredential& cred) { return cred.ssid == hiddenSsid; });
+  }
+
   if (cred != credentials.end()) {
     credentials.erase(cred);
     Serial.printf("[%lu] [WCS] Removed credentials for: %s\n", millis(), ssid.c_str());
@@ -134,8 +148,16 @@ bool WifiCredentialStore::removeCredential(const std::string& ssid) {
 }
 
 const WifiCredential* WifiCredentialStore::findCredential(const std::string& ssid) const {
-  const auto cred = find_if(credentials.begin(), credentials.end(),
+  // Try exact match first
+  auto cred = find_if(credentials.begin(), credentials.end(),
                             [&ssid](const WifiCredential& cred) { return cred.ssid == ssid; });
+
+  // If not found, check if it exists as a hidden network
+  if (cred == credentials.end()) {
+      std::string hiddenSsid = HIDDEN_PREFIX + ssid;
+      cred = find_if(credentials.begin(), credentials.end(),
+                     [&hiddenSsid](const WifiCredential& cred) { return cred.ssid == hiddenSsid; });
+  }
 
   if (cred != credentials.end()) {
     return &*cred;
@@ -150,4 +172,19 @@ void WifiCredentialStore::clearAll() {
   credentials.clear();
   saveToFile();
   Serial.printf("[%lu] [WCS] Cleared all WiFi credentials\n", millis());
+}
+
+std::vector<WifiCredential> WifiCredentialStore::getHiddenNetworks() const {
+    std::vector<WifiCredential> hiddenList;
+
+    for(const auto& cred : credentials) {
+        if (isInternalHidden(cred.ssid)) {
+            // Create a copy so we can sanitize the SSID before returning
+            WifiCredential cleanCred = cred;
+            // Remove the first char (the prefix)
+            cleanCred.ssid = cred.ssid.substr(1);
+            hiddenList.push_back(cleanCred);
+        }
+    }
+    return hiddenList;
 }
