@@ -6,7 +6,6 @@
 #include <map>
 
 #include "MappedInputManager.h"
-#include "WifiCredentialStore.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -156,6 +155,10 @@ void WifiSelectionActivity::processWifiScanResults() {
     networks.push_back(pair.second);
   }
 
+  hiddenNetworks = WIFI_STORE.getHiddenNetworks();
+
+
+
   // Sort by signal strength (strongest first)
   std::sort(networks.begin(), networks.end(),
             [](const WifiNetworkInfo& a, const WifiNetworkInfo& b) { return a.rssi > b.rssi; });
@@ -172,16 +175,19 @@ void WifiSelectionActivity::processWifiScanResults() {
 }
 
 void WifiSelectionActivity::selectNetwork(const int index) {
-  if (index < 0 || index >= 1 + static_cast<int>(networks.size())) {
+  if (index < 0) {
     return;
   }
 
+  if (index >= 1 + static_cast<int>(hiddenNetworks.size()) + static_cast<int>(networks.size())) {
+    return;
+  }
+
+
   if (index == static_cast<int>(networks.size())) {
     // HIDDEN NETWORK
-
     hidden_ssid.clear();
     hidden_password.clear();
-
 
     state = WifiSelectionState::HIDDEN_NAME_ENTRY;
     xSemaphoreTake(renderingMutex, portMAX_DELAY);
@@ -203,6 +209,19 @@ void WifiSelectionActivity::selectNetwork(const int index) {
     updateRequired = true;
     xSemaphoreGive(renderingMutex);
 
+    return;
+  }
+
+  if (index >= static_cast<int>(networks.size())) {
+    const auto& network = hiddenNetworks[index-static_cast<int>(networks.size())-1];
+    usedSavedPassword = true;
+
+    hidden_ssid = network.ssid;
+    hidden_password = network.password;
+
+    Serial.printf("Connecting to %s:%s\n", hidden_ssid.c_str(), hidden_password.c_str());
+
+    attemptConnection(true);
     return;
   }
 
@@ -253,6 +272,9 @@ void WifiSelectionActivity::selectNetwork(const int index) {
 }
 
 void WifiSelectionActivity::attemptConnection(bool hidden) {
+  // Used for password saving
+  hiddenConnection = hidden;
+
   state = WifiSelectionState::CONNECTING;
   connectionStartTime = millis();
   connectedIP.clear();
@@ -289,7 +311,8 @@ void WifiSelectionActivity::checkConnectionStatus() {
 
     // If we entered a new password, ask if user wants to save it
     // Otherwise, immediately complete so parent can start web server
-    if (!usedSavedPassword && !enteredPassword.empty()) {
+    if ((!hiddenConnection && !usedSavedPassword && !enteredPassword.empty())
+        || (hiddenConnection && !usedSavedPassword && !hidden_password.empty())) {
       state = WifiSelectionState::SAVE_PROMPT;
       savePromptSelection = 0;  // Default to "Yes"
       updateRequired = true;
@@ -394,7 +417,11 @@ void WifiSelectionActivity::loop() {
       if (savePromptSelection == 0) {
         // User chose "Yes" - save the password
         xSemaphoreTake(renderingMutex, portMAX_DELAY);
-        WIFI_STORE.addCredential(selectedSSID, enteredPassword);
+        if(hiddenConnection) {
+          WIFI_STORE.addCredential(hidden_ssid, hidden_password, true);
+        } else {
+          WIFI_STORE.addCredential(selectedSSID, enteredPassword, false);
+        }
         xSemaphoreGive(renderingMutex);
       }
       // Complete - parent will start web server
@@ -424,7 +451,13 @@ void WifiSelectionActivity::loop() {
       if (forgetPromptSelection == 1) {
         // User chose "Forget network" - forget the network
         xSemaphoreTake(renderingMutex, portMAX_DELAY);
-        WIFI_STORE.removeCredential(selectedSSID);
+
+        if (hiddenConnection) {
+          WIFI_STORE.removeCredential(hidden_ssid);
+        } else {
+          WIFI_STORE.removeCredential(selectedSSID);
+        }
+
         xSemaphoreGive(renderingMutex);
         // Update the network list to reflect the change
         const auto network = find_if(networks.begin(), networks.end(),
@@ -432,6 +465,10 @@ void WifiSelectionActivity::loop() {
         if (network != networks.end()) {
           network->hasSavedPassword = false;
         }
+
+        // There is no need to use the old list, we can read it again from
+        // the store
+        hiddenNetworks = WIFI_STORE.getHiddenNetworks();
       }
       // Go back to network list (whether Cancel or Forget network was selected)
       state = WifiSelectionState::NETWORK_LIST;
@@ -488,12 +525,12 @@ void WifiSelectionActivity::loop() {
 
     // Handle navigation
     buttonNavigator.onNext([this] {
-      selectedNetworkIndex = ButtonNavigator::nextIndex(selectedNetworkIndex, networks.size() + 1);
+      selectedNetworkIndex = ButtonNavigator::nextIndex(selectedNetworkIndex, networks.size() + 1 + hiddenNetworks.size());
       updateRequired = true;
     });
 
     buttonNavigator.onPrevious([this] {
-      selectedNetworkIndex = ButtonNavigator::previousIndex(selectedNetworkIndex, networks.size() + 1);
+      selectedNetworkIndex = ButtonNavigator::previousIndex(selectedNetworkIndex, networks.size() + 1 + hiddenNetworks.size());
       updateRequired = true;
     });
   }
@@ -578,7 +615,13 @@ void WifiSelectionActivity::renderNetworkList() const {
   // Draw header
   renderer.drawCenteredText(UI_12_FONT_ID, 15, "WiFi Networks", true, EpdFontFamily::BOLD);
 
-  if (networks.empty()) {
+
+  for (const WifiCredential& hn: hiddenNetworks) {
+    Serial.printf("Found %s:%s\n", hn.ssid, hn.password);
+  }
+
+
+  if (networks.empty() && hiddenNetworks.empty()) {
     // No networks found or scan failed
     const auto height = renderer.getLineHeight(UI_10_FONT_ID);
     const auto top = (pageHeight - height) / 2;
@@ -598,21 +641,22 @@ void WifiSelectionActivity::renderNetworkList() const {
 
     // Draw networks
     int displayIndex = 0;
+
+    const int selection_indicator_x = 5;
+    const int network_displayname_x = 20;
+    const int network_strength_offset_x = 90;
+    const int network_strength_x = pageWidth - network_strength_offset_x;
+    const int network_savedpassword_offset_x = 50;
+    const int network_savedpassword_x = pageWidth - network_savedpassword_offset_x;
+    const int network_haspassword_offset_x = 30;
+    const int network_haspassword_x = pageWidth - network_haspassword_offset_x;
+    const int network_scroll_offset_x = 15;
+    const int network_scroll_x = 15;
+
     // +1 here handles the last entry, the "HIDDEN NETWORK" entry
     for (size_t i = scrollOffset; i < networks.size() + 1 && displayIndex < maxVisibleNetworks; i++, displayIndex++) {
       const int networkY = startY + displayIndex * lineHeight;
       const auto& network = networks[i];
-
-      const int selection_indicator_x = 5;
-      const int network_displayname_x = 20;
-      const int network_strength_offset_x = 90;
-      const int network_strength_x = pageWidth - network_strength_offset_x;
-      const int network_savedpassword_offset_x = 50;
-      const int network_savedpassword_x = pageWidth - network_savedpassword_offset_x;
-      const int network_haspassword_offset_x = 30;
-      const int network_haspassword_x = pageWidth - network_haspassword_offset_x;
-      const int network_scroll_offset_x = 15;
-      const int network_scroll_x = 15;
 
 
       // Draw selection indicator
@@ -621,7 +665,7 @@ void WifiSelectionActivity::renderNetworkList() const {
       }
 
       if(i==networks.size()) {
-              renderer.drawText(UI_10_FONT_ID, network_displayname_x, networkY, "CONNECT TO HIDDEN NETWORK");
+              renderer.drawText(UI_10_FONT_ID, network_displayname_x, networkY, "<NEW HIDDEN NETWORK>");
               continue;
       }
 
@@ -647,6 +691,23 @@ void WifiSelectionActivity::renderNetworkList() const {
       }
     }
 
+    // FIXME: fix according to offset
+
+    Serial.printf("hiddenNetworks.size() = %d\n", hiddenNetworks.size());
+
+    for (size_t hidden_i = 0, i = networks.size() + 1; hidden_i < hiddenNetworks.size(); i++, hidden_i++) {
+      Serial.printf("hidden_i = %d, i = %d\n", hidden_i, i);
+
+      const int networkY = startY + displayIndex * lineHeight;
+      if (static_cast<int>(i) == selectedNetworkIndex) {
+        renderer.drawText(UI_10_FONT_ID, selection_indicator_x, networkY, ">");
+      }
+
+      renderer.drawText(UI_10_FONT_ID, network_displayname_x, networkY, hiddenNetworks[hidden_i].ssid.c_str());
+
+      renderer.drawText(UI_10_FONT_ID, network_haspassword_x, networkY, "H");
+    }
+
     // Draw scroll indicators if needed
     if (scrollOffset > 0) {
       renderer.drawText(SMALL_FONT_ID, pageWidth - 15, startY - 10, "^");
@@ -665,7 +726,7 @@ void WifiSelectionActivity::renderNetworkList() const {
   renderer.drawText(SMALL_FONT_ID, 20, pageHeight - 105, cachedMacAddress.c_str());
 
   // Draw help text
-  renderer.drawText(SMALL_FONT_ID, 20, pageHeight - 75, "* = Encrypted | + = Saved");
+  renderer.drawText(SMALL_FONT_ID, 20, pageHeight - 75, "* = Encrypted | + = Saved | H = Hidden");
   const auto labels = mappedInput.mapLabels("« Back", "Connect", "", "");
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 }
@@ -680,7 +741,12 @@ void WifiSelectionActivity::renderConnecting() const {
   } else {
     renderer.drawCenteredText(UI_12_FONT_ID, top - 40, "Connecting...", true, EpdFontFamily::BOLD);
 
-    std::string ssidInfo = "to " + selectedSSID;
+    std::string ssidInfo = "to ";
+    if (hiddenConnection) {
+      ssidInfo += hidden_ssid;
+    } else {
+      ssidInfo += selectedSSID;
+    }
     if (ssidInfo.length() > 25) {
       ssidInfo.replace(22, ssidInfo.length() - 22, "...");
     }
@@ -717,7 +783,13 @@ void WifiSelectionActivity::renderSavePrompt() const {
 
   renderer.drawCenteredText(UI_12_FONT_ID, top - 40, "Connected!", true, EpdFontFamily::BOLD);
 
-  std::string ssidInfo = "Network: " + selectedSSID;
+  std::string ssidInfo = "Network: ";
+  if (hiddenConnection) {
+    ssidInfo += hidden_ssid;
+  } else {
+    ssidInfo += selectedSSID;
+  }
+
   if (ssidInfo.length() > 28) {
     ssidInfo.replace(25, ssidInfo.length() - 25, "...");
   }
@@ -772,7 +844,13 @@ void WifiSelectionActivity::renderForgetPrompt() const {
 
   renderer.drawCenteredText(UI_12_FONT_ID, top - 40, "Connection Failed", true, EpdFontFamily::BOLD);
 
-  std::string ssidInfo = "Network: " + selectedSSID;
+  std::string ssidInfo = "Network: ";
+
+  if (hiddenConnection) {
+    ssidInfo += hidden_ssid;
+  } else {
+    ssidInfo += selectedSSID;
+  }
   if (ssidInfo.length() > 28) {
     ssidInfo.replace(25, ssidInfo.length() - 25, "...");
   }

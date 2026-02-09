@@ -11,6 +11,7 @@
 
 #include "activities/ActivityWithSubactivity.h"
 #include "util/ButtonNavigator.h"
+#include "WifiCredentialStore.h"
 
 #define DEFAULT_UNKNOWN_SSID_INPUT ""
 #define DEFAULT_UNKNOWN_PASS_INPUT ""
@@ -61,6 +62,8 @@ class WifiSelectionActivity final : public ActivityWithSubactivity {
   // hidden network stuff
   std::string hidden_ssid;
   std::string hidden_password;
+  bool hiddenConnection = false;
+  std::vector<WifiCredential> hiddenNetworks;
 
   // Selected network for connection
   std::string selectedSSID;
